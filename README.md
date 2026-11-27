@@ -23,25 +23,29 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; iex ((New-Object System.Net.We
 
 ## ⌨️ Cẩm Nang Lệnh (CLI)
 
-Sau khi cài đặt xong, bạn có thể mở `cmd` hoặc `PowerShell` ở bất kỳ đâu và sử dụng lệnh `mmephoto` để điều khiển:
+Bấm đúp biểu tượng **"Dong bo anh LL"** trên màn hình (hoặc gõ `mmephoto`) để mở **bảng điều khiển**: trạng thái có màu ở đầu (xanh = bình thường, vàng = đang tải ảnh, đỏ = không chạy/lỗi mạng kèm việc cần làm), chọn số để làm, làm xong quay lại menu.
 
-- `mmephoto setup` : Mở giao diện để nhập Mã Cài Đặt (Setup Code) và cấu hình thư mục ảnh.
-- `mmephoto start` : Bật tiến trình đồng bộ ảnh chạy ngầm.
-- `mmephoto stop` : Tắt tiến trình đồng bộ ảnh chạy ngầm.
-- `mmephoto update` : Tải bản mới nhất từ Github (không cần Git) rồi bật lại tool.
-- `mmephoto reset` : Xóa cấu hình hiện tại để đăng ký lại Phòng khác.
-- `mmephoto restart` : Khởi động lại đồng bộ (khi nghi bị treo) rồi hiện trạng thái.
-- `mmephoto status` : Xem tool có đang chạy không, số ảnh đang chờ, lỗi gần nhất và 20 dòng log cuối.
-- `mmephoto help` : Xem danh sách lệnh.
+| Phím | Việc |
+|---|---|
+| 1 | Xem trạng thái + log có màu, tự làm mới mỗi 3 giây |
+| 2 | Khởi động lại đồng bộ (khi nghi bị treo) |
+| 3 | Bật (kiểm tra tool đã chạy thật) |
+| 4 | Tắt (hỏi lại trước) |
+| 5 | Cập nhật bản mới |
+| 9 | Quản trị: cài chạy cùng Windows, đổi phòng, mở thư mục/log |
+| 0 | Thoát menu (tool vẫn chạy ngầm) |
+
+Lệnh gõ trực tiếp vẫn dùng được: `mmephoto status`, `restart`, `start`, `stop`, `update`, `install`, `setup`, `reset`, `help`.
 
 ---
 
 ## 🆘 Hướng dẫn cho nhân viên khi ảnh không lên web
 
 1. Đợi khoảng **1 phút** (tool quét lại thư mục mỗi 30 giây).
-2. Bấm đúp biểu tượng **"Khoi dong lai Dong bo anh LL"** trên màn hình desktop. Cửa sổ hiện ra sau 15 giây:
-   - Dòng `Tình trạng` ghi **ĐANG CHẠY** là tool đã chạy lại.
-   - Ghi **KHÔNG CHẠY**, hoặc ảnh vẫn không lên: chụp màn hình cửa sổ đó gửi quản lý.
+2. Bấm đúp biểu tượng **"Dong bo anh LL"** trên màn hình desktop:
+   - Dải màu **xanh** "ĐANG CHẠY BÌNH THƯỜNG": tool ổn, xem "Ảnh gần nhất" để đối chiếu với web.
+   - Dải màu **đỏ**: làm theo dòng chữ đỏ ngay bên dưới (thường là nhấn **2** để khởi động lại).
+   - Vẫn không được: nhấn 1, chụp màn hình gửi quản lý.
 3. Khi cửa sổ log của tool đang mở: **thu nhỏ (minimize), đừng đóng**. Bấm chuột vào trong cửa sổ không còn làm tool đứng nữa (bản 2.0 đã tắt chế độ QuickEdit).
 4. Mẹo đặt tên thư mục khách: thêm ngày giờ, ví dụ `2711_2015_linh`, để không trùng tên khách cũ.
 
@@ -53,7 +57,7 @@ Sau khi cài đặt xong, bạn có thể mở `cmd` hoặc `PowerShell` ở b�
 - **Thư mục trùng tên khách cũ:** tool nhớ từng thư mục đã gửi lên với tên phiên nào (`session_folders.json`). Thư mục bị xoá rồi tạo lại cùng tên, hoặc để quá 3 giờ (`session_reuse_hours`) rồi lại có ảnh mới, sẽ lên web với tên phiên mới, ví dụ `Linh_2711`, thay vì bị bỏ qua hoặc đè ảnh khách cũ.
 - **Nhớ file theo nội dung:** `processed_files.json` lưu đường dẫn + kích thước + giờ sửa. File cùng tên nhưng nội dung mới sẽ được upload lại. Danh sách được dọn file đã xoá mỗi 10 phút.
 - **Log bỏ qua file:** ảnh có đuôi không hỗ trợ (`.tif`, `.heic`, RAW...) hoặc đã upload rồi đều có 1 dòng `[-] Bỏ qua ...` kèm lý do.
-- **Trạng thái:** `sync_status.json` (cho `mmephoto status`), tiêu đề cửa sổ (`OK` / `ĐANG TẢI` / `LỖI MẠNG` + số file chờ), và heartbeat mỗi phút gửi lên server (`/api/sync-heartbeat`, server chưa hỗ trợ thì bỏ qua).
+- **Trạng thái:** `sync_status.json` (cho bảng điều khiển và `mmephoto status`), tiêu đề cửa sổ (`OK` / `ĐANG TẢI` / `LỖI MẠNG` + số file chờ), và heartbeat mỗi phút gửi lên server (`/api/sync-heartbeat`, server chưa hỗ trợ thì bỏ qua).
 
 ## 🧪 Test
 

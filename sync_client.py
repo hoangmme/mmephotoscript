@@ -224,8 +224,16 @@ def _serve_focus_requests(sock):
             with conn:
                 conn.settimeout(2)
                 req = conn.recv(64).strip()
-                info = {"pid": os.getpid(), "hwnd": _get_console_hwnd() or 0, "title": CONSOLE_TITLE}
+                info = {"pid": os.getpid(), "hwnd": _get_console_hwnd() or 0, "title": CONSOLE_TITLE,
+                        "version": globals().get("VERSION"),
+                        "startedAt": globals().get("stats", {}).get("started_at")}
                 conn.sendall(json.dumps(info).encode("utf-8"))
+                # Chờ phía hỏi đóng kết nối trước: nếu bản đang chạy đóng trước, cổng khoá bị hệ điều hành
+                # giữ (TIME_WAIT) ~30-60 giây sau khi tắt tool -> bật lại ngay thì bản mới tưởng đang có bản chạy.
+                try:
+                    conn.recv(1)
+                except OSError:
+                    pass
                 if req == b"FOCUS":
                     _log = globals().get("log", print)
                     _log("[*] Có lần chạy mới -> đã đưa cửa sổ này lên trước. "
@@ -233,20 +241,35 @@ def _serve_focus_requests(sock):
         except Exception:
             pass
 
+def _ask_instance(request, timeout=2):
+    """Gửi 1 yêu cầu tới bản đang chạy qua cổng khoá, đọc câu trả lời JSON rồi TỰ ĐÓNG kết nối trước
+    (để cổng khoá của bản đang chạy không bị giữ lại sau khi nó tắt). Trả về dict, hoặc None nếu
+    kết nối được mà không có câu trả lời hợp lệ (bản cũ)."""
+    with socket.create_connection(("127.0.0.1", LOCK_PORT), timeout=timeout) as c:
+        c.settimeout(timeout)
+        c.sendall(request + b"\n")
+        buf = b""
+        while True:
+            try:
+                part = c.recv(4096)
+            except socket.timeout:
+                break
+            if not part:
+                break
+            buf += part
+            try:
+                return json.loads(buf.decode("utf-8"))
+            except ValueError:
+                continue
+    try:
+        return json.loads(buf.decode("utf-8")) if buf else None
+    except ValueError:
+        return None
+
 def _focus_existing_instance():
     """Lần chạy sau: hỏi bản đang chạy rồi đưa cửa sổ terminal của nó lên trước. Trả về True nếu thành công."""
-    info = {}
     try:
-        with socket.create_connection(("127.0.0.1", LOCK_PORT), timeout=2) as c:
-            c.settimeout(2)
-            c.sendall(b"FOCUS\n")
-            chunks = []
-            while True:
-                part = c.recv(4096)
-                if not part:
-                    break
-                chunks.append(part)
-        info = json.loads(b"".join(chunks).decode("utf-8") or "{}")
+        info = _ask_instance(b"FOCUS", timeout=2) or {}
     except Exception:
         info = {}   # Bản cũ (chưa có IPC) không trả lời -> dùng tìm theo tiêu đề
 
@@ -270,6 +293,10 @@ def ensure_single_instance(port=LOCK_PORT):
     global _lock_socket
     try:
         _lock_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name != 'nt':
+            # macOS/Linux: cho bind lại cổng còn kết nối cũ ở TIME_WAIT (vẫn KHÔNG cho 2 bản cùng lắng nghe).
+            # Windows thì không: SO_REUSEADDR trên Windows cho phép 2 tiến trình cùng giữ cổng.
+            _lock_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         _lock_socket.bind(("127.0.0.1", port))
         _lock_socket.listen(5)
     except (socket.error, OSError):
@@ -333,7 +360,7 @@ def _no_window_kwargs():
     return {"creationflags": 0x08000000} if os.name == 'nt' else {}
 
 # --- PHIÊN BẢN & HẰNG SỐ ---
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 CHILD_ENV = "MME_SYNC_CHILD"        # có biến này = đang là tiến trình đồng bộ (con của bộ giám sát)
 EXIT_RESTART = 3                    # tiến trình con thoát mã này = "cập nhật code rồi chạy lại tôi"
 MONITOR_INTERVAL = 30               # giây: tự kiểm tra sức khoẻ, ghi trạng thái, cập nhật tiêu đề cửa sổ
@@ -479,8 +506,9 @@ class _Tee:
     - File log quá 5MB thì đổi tên thành .old và mở file mới (chỉ bộ giám sát ghi file này)."""
     MAX_BYTES = 5 * 1024 * 1024
 
-    def __init__(self, stream, path):
+    def __init__(self, stream, path, colorize=False):
         self.stream = stream
+        self.colorize = colorize
         self.path = path
         self.lock = threading.Lock()
         self.file = None
@@ -510,6 +538,8 @@ class _Tee:
         while True:
             data = self._console.get()
             try:
+                if self.colorize:
+                    data = "\n".join(colorize_line(l) if l else l for l in data.split("\n"))
                 if self.stream:
                     self.stream.write(data)
                     self.stream.flush()
@@ -875,9 +905,10 @@ def note_error(msg, network=False):
         if network and not stats["net_down_since"]:
             stats["net_down_since"] = time.time()
 
-def note_upload_ok():
+def note_upload_ok(desc=None):
     with stats_lock:
         stats["uploaded"] += 1
+        stats["last_upload_file"] = desc
         stats["last_upload_at"] = time.time()
         stats["net_down_since"] = None
 
@@ -1064,8 +1095,8 @@ def process_and_upload(file_path, room_id, session_id, seq=None, folder_key=None
     # nếu file bị ghi đè trong lúc upload thì lần quét sau thấy khác và upload lại.
     mark_processed(abs_path, fingerprint)
     touch_folder_upload(folder_key)
-    note_upload_ok()
-    log(f"    [OK] {tag} Hoàn tất.")
+    note_upload_ok(f"{send_session}/{filename}")
+    log(f"    [OK] {tag} Đã lên web.")
     return True
 
 # --- GIỮ ĐÚNG THỨ TỰ ẢNH ---
@@ -1279,6 +1310,8 @@ def status_snapshot(now=None):
         "failed": failed,
         "uploaded": s["uploaded"],
         "lastUploadAt": s["last_upload_at"],
+        "lastUploadFile": s.get("last_upload_file"),
+        "supervisorPid": os.getppid(),
         "lastError": s["last_error"],
         "lastErrorAt": s["last_error_at"],
         "netDownSince": s["net_down_since"],
@@ -1582,10 +1615,11 @@ def supervise(cmd, update=auto_update, sleep=time.sleep, max_runs=None):
         sleep(delay)
     return None
 
-SHORTCUT_NAME = "Khoi dong lai Dong bo anh LL.lnk"
+SHORTCUT_NAME = "Dong bo anh LL.lnk"
+OLD_SHORTCUT_NAMES = ("Khoi dong lai Dong bo anh LL.lnk",)
 
 def ensure_desktop_shortcut():
-    """Tạo biểu tượng trên màn hình: nhân viên bấm đúp để khởi động lại đồng bộ (không phải gõ lệnh)."""
+    """Biểu tượng trên màn hình: nhân viên bấm đúp mở bảng điều khiển (trạng thái + bật/tắt/khởi động lại)."""
     if os.name != 'nt':
         return
     def _q(s):
@@ -1593,17 +1627,20 @@ def ensure_desktop_shortcut():
     bat = os.path.join(BASE_DIR, "mmephoto.bat")
     if not os.path.exists(bat):
         return
-    arguments = f'/c ""{bat}" restart"'
+    arguments = f'/c ""{bat}""'
+    remove_old = "".join(
+        f"$o=Join-Path $d '{_q(n)}';if(Test-Path -LiteralPath $o){{Remove-Item -LiteralPath $o -Force}};"
+        for n in OLD_SHORTCUT_NAMES)
     ps = ("$d=[Environment]::GetFolderPath('Desktop');"
+          + remove_old +
           f"$p=Join-Path $d '{_q(SHORTCUT_NAME)}';"
-          "if(-not (Test-Path -LiteralPath $p)){"
           "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p);"
           "$s.TargetPath=$env:ComSpec;"
           f"$s.Arguments='{_q(arguments)}';"
           f"$s.WorkingDirectory='{_q(BASE_DIR)}';"
           "$s.IconLocation='shell32.dll,238';"
-          "$s.Description='Khoi dong lai cong cu dong bo anh LL Photobooth';"
-          "$s.Save()}")
+          "$s.Description='Bang dieu khien dong bo anh LL Photobooth';"
+          "$s.Save()")
 
     def _run():
         try:
@@ -1623,7 +1660,8 @@ def supervisor_main():
     CONSOLE_TITLE = f"{WINDOW_TITLE_PREFIX} - {BRANCH_ID} / {ROOM_ID}"
     set_console_title(CONSOLE_TITLE)
     disable_quick_edit()
-    sys.stdout = _Tee(sys.stdout, LOG_FILE)
+    colored = enable_color()
+    sys.stdout = _Tee(sys.stdout, LOG_FILE, colorize=colored)
     sys.stderr = sys.stdout
     log(f"[*] LL Photobooth Sync v{VERSION}: bộ giám sát khởi động (tự cập nhật, tự chạy lại khi lỗi).")
     ensure_desktop_shortcut()
@@ -1669,52 +1707,467 @@ def pid_alive(pid):
     except OSError:
         return False
 
-def _fmt_time(ts):
-    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts)) if ts else "chưa có"
+# ===================================================================================================
+# GIAO DIỆN CHO NHÂN VIÊN: màu sắc, trạng thái, bảng điều khiển (mmephoto / biểu tượng "Dong bo anh LL")
+# ===================================================================================================
+_COLOR = False
+C = {"reset": "\033[0m", "dim": "\033[90m", "bold": "\033[1m", "green": "\033[92m", "yellow": "\033[93m",
+     "red": "\033[91m", "cyan": "\033[96m", "white": "\033[97m",
+     "bg_green": "\033[42;30m", "bg_yellow": "\033[43;30m", "bg_red": "\033[41;97m"}
 
-def print_status(out=None):
-    """mmephoto status: tool có đang chạy không, hàng chờ, lỗi gần nhất, 20 dòng log cuối."""
-    out = out or sys.stdout
-    def p(line=""):
-        out.write(line + "\n")
-    data = _read_json(STATUS_FILE, backup=False)
-    p("================ TRẠNG THÁI ĐỒNG BỘ ẢNH ================")
-    if not isinstance(data, dict):
-        p("Chưa có thông tin trạng thái (tool chưa chạy bản 2.0 lần nào).")
-    else:
-        age = time.time() - (data.get("updatedAt") or 0)
-        # Trạng thái mới cập nhật CHƯA đủ: ngay sau "mmephoto restart" file vẫn là của tiến trình vừa bị tắt
-        running = age < 120 and pid_alive(data.get("pid"))
-        p(f"Tình trạng   : {'ĐANG CHẠY - ' + str(data.get('state')) if running else 'KHÔNG CHẠY (cập nhật lần cuối ' + _fmt_time(data.get('updatedAt')) + ')'}")
-        p(f"Phiên bản    : {data.get('version')}   Chi nhánh/Phòng: {data.get('branch')}/{data.get('room')}")
-        p(f"Thư mục chụp : {data.get('watchFolder')} {'' if data.get('watchFolderOk') else '(KHÔNG TÌM THẤY!)'}")
-        p(f"Đang chờ     : {data.get('queue')} file, đang tải {data.get('busy')} file, lỗi chờ thử lại {data.get('failed')} file")
-        p(f"Đã upload    : {data.get('uploaded')} file từ lúc chạy, gần nhất {_fmt_time(data.get('lastUploadAt'))}")
-        if data.get("lastError"):
-            p(f"Lỗi gần nhất : {_fmt_time(data.get('lastErrorAt'))} - {data.get('lastError')}")
-        if data.get("restartReason"):
-            p(f"Lần tự khởi động lại gần nhất: {data.get('restartReason')}")
-        if not running:
-            p("")
-            p(">>> Tool KHÔNG chạy. Bấm đúp biểu tượng 'Khoi dong lai Dong bo anh LL' trên màn hình")
-            p(">>> hoặc gõ: mmephoto restart")
-    p("------------------- 20 dòng log cuối -------------------")
+def enable_color(stream=None):
+    """Bật màu cho console (mã ANSI). Windows 10+: phải bật chế độ VT cho cửa sổ CMD.
+    Không phải màn hình (bị chuyển hướng ra file/pipe), NO_COLOR, hoặc Windows cũ -> không màu."""
+    global _COLOR
+    stream = stream or sys.__stdout__
+    _COLOR = False
+    if os.environ.get("NO_COLOR"):
+        return False
     try:
-        with open(LOG_FILE, 'r', encoding='utf-8', errors='replace') as f:
-            for line in f.readlines()[-20:]:
-                p(line.rstrip("\n"))
+        if not stream or not stream.isatty():
+            return False
+    except Exception:
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel32.GetStdHandle.restype = wintypes.HANDLE
+            kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+            kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            handle = kernel32.GetStdHandle(wintypes.DWORD(-11 & 0xFFFFFFFF))  # STD_OUTPUT_HANDLE
+            mode = wintypes.DWORD()
+            if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                return False
+            if not kernel32.SetConsoleMode(handle, mode.value | 0x0004):  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                return False
+        except Exception:
+            return False
+    _COLOR = True
+    return True
+
+def paint(text, *styles):
+    if not _COLOR or not styles:
+        return text
+    return "".join(C[s] for s in styles) + text + C["reset"]
+
+# Loại dòng log -> màu. Thứ tự quan trọng: thẻ đầu tiên khớp quyết định màu cả dòng.
+LOG_STYLES = (
+    ("[OK]", "green"),
+    ("[LỖI", "red"),
+    ("[TỰ KHỞI ĐỘNG LẠI]", "yellow"),
+    ("[THỬ LẠI]", "yellow"),
+    ("[CẢNH BÁO]", "yellow"),
+    ("[-] Bỏ qua", "yellow"),
+    ("[!]", "cyan"),
+    ("[CẬP NHẬT]", "cyan"),
+)
+_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2}) )(.*)$")
+
+def colorize_line(line, short_time=False):
+    """Tô màu 1 dòng log: giờ màu xám, nội dung theo loại ([OK] xanh, [LỖI] đỏ, bỏ qua vàng...)."""
+    m = _TS_RE.match(line)
+    ts, body = ((m.group(2) if short_time else m.group(1).rstrip()), m.group(3)) if m else ("", line)
+    if short_time:
+        body = body.strip()
+    style = next((s for tag, s in LOG_STYLES if tag in body), None)
+    body_out = paint(body, style) if style else body
+    return (paint(ts, "dim") + " " + body_out) if ts else body_out
+
+def ago(ts, now=None):
+    """'vừa xong', '2 phút trước', '3 giờ trước'... dễ đọc hơn ngày giờ đầy đủ."""
+    if not ts:
+        return "chưa có"
+    sec = int((now or time.time()) - ts)
+    if sec < 10:
+        return "vừa xong"
+    if sec < 60:
+        return f"{sec} giây trước"
+    if sec < 3600:
+        return f"{sec // 60} phút trước"
+    if sec < 86400:
+        return f"{sec // 3600} giờ trước"
+    return time.strftime('%d/%m %H:%M', time.localtime(ts))
+
+def query_supervisor(timeout=1.5):
+    """Hỏi bộ giám sát (cổng khoá 127.0.0.1:49512) còn sống không. Trả về thông tin hoặc None.
+    Bản cũ (< 2.0) không trả lời gì nhưng vẫn giữ cổng -> {"old": True}."""
+    try:
+        info = _ask_instance(b"INFO", timeout=timeout)
     except OSError:
-        p("(chưa có file log)")
-    p("========================================================")
+        return None  # không ai giữ cổng = không chạy
+    # Kết nối được mà không có câu trả lời hợp lệ = bản cũ (< 2.0) đang giữ cổng
+    return info if isinstance(info, dict) and info else {"old": True}
+
+def gather_state(now=None):
+    """Tình trạng tool cho màn hình: (màu, tiêu đề, gợi ý việc cần làm, dữ liệu trạng thái)."""
+    now = now or time.time()
+    data = _read_json(STATUS_FILE, backup=False)
+    data = data if isinstance(data, dict) else {}
+    sup = query_supervisor()
+    child_ok = bool(data) and now - (data.get("updatedAt") or 0) < 120 and pid_alive(data.get("pid"))
+    if not sup and not child_ok:
+        stopped = data.get("updatedAt")
+        hint = "Nhấn 2 để bật lại." + (f" (Dừng từ {ago(stopped, now)})" if stopped else "")
+        return "red", "KHÔNG CHẠY - ẢNH SẼ KHÔNG LÊN WEB", hint, data
+    if not child_ok:
+        if sup and (sup.get("old") or "version" not in sup):
+            return "yellow", "ĐANG CHẠY BẢN CŨ", "Nhấn 5 để cập nhật lên bản mới.", data
+        if sup and now - (sup.get("startedAt") or now) < 90:
+            return "yellow", "ĐANG KHỞI ĐỘNG...", "Chờ vài giây.", data
+        return "red", "BỊ KẸT - KHÔNG BÁO TRẠNG THÁI", "Nhấn 2 để khởi động lại.", data
+    if not data.get("watchFolderOk", True):
+        return "red", "KHÔNG THẤY THƯ MỤC CHỤP", f"Kiểm tra ổ/thư mục: {data.get('watchFolder')}", data
+    if data.get("state") == "LỖI MẠNG":
+        return "red", "LỖI MẠNG - ẢNH ĐANG CHỜ GỬI LẠI", "Kiểm tra mạng/Wi-Fi của máy. Tool tự gửi lại khi có mạng.", data
+    pending = (data.get("queue") or 0) + (data.get("busy") or 0)
+    if pending:
+        return "yellow", f"ĐANG TẢI {pending} ẢNH", "Ảnh đang được đẩy lên web.", data
+    return "green", "ĐANG CHẠY BÌNH THƯỜNG", "", data
+
+def render_status(now=None, log_lines=0, width=58):
+    """Các dòng màn hình trạng thái (đã tô màu nếu bật màu)."""
+    now = now or time.time()
+    color, title, hint, data = gather_state(now)
+    lines = []
+    lines.append(paint(f"  LL PHOTOBOOTH - ĐỒNG BỘ ẢNH   v{data.get('version') or VERSION}", "white", "bold"))
+    lines.append(paint(f"  {data.get('branch') or BRANCH_ID or '?'} / {data.get('room') or ROOM_ID or '?'}", "dim"))
+    banner = f"  ● {title}"
+    lines.append(" " + paint(banner.ljust(width), "bg_" + color))
+    if hint:
+        lines.append("  " + paint("→ " + hint, color))
+    if data:
+        last = data.get("lastUploadAt")
+        last_file = data.get("lastUploadFile")
+        lines.append(f"  Ảnh gần nhất  : {paint(ago(last, now), 'white')}"
+                     + (paint(f" ({last_file})", "dim") if last_file else ""))
+        pending = (data.get("queue") or 0) + (data.get("busy") or 0)
+        failed = data.get("failed") or 0
+        lines.append(f"  Đang chờ      : {paint(str(pending) + ' ảnh', 'yellow' if pending else 'green')}"
+                     f"     Lỗi chờ thử lại: {paint(str(failed), 'red' if failed else 'green')}")
+        if data.get("lastError") and now - (data.get("lastErrorAt") or 0) < 3600:
+            lines.append(f"  Lỗi gần nhất  : {paint(ago(data.get('lastErrorAt'), now), 'red')} "
+                         + paint(str(data.get("lastError"))[:80], "dim"))
+        if data.get("restartReason"):
+            lines.append(paint(f"  Lần tự khởi động lại gần nhất: {data.get('restartReason')}", "dim"))
+    if log_lines:
+        lines.append("")
+        lines.append(paint("─── log gần nhất " + "─" * (width - 16), "dim"))
+        try:
+            with open(LOG_FILE, 'r', encoding='utf-8', errors='replace') as f:
+                tail = [l.rstrip("\n") for l in f.readlines()[-log_lines:]]
+            for l in tail:
+                if l.strip():
+                    lines.append(colorize_line(l, short_time=True))
+        except OSError:
+            lines.append(paint("(chưa có file log)", "dim"))
+    return lines, color
+
+def print_status(out=None, log_lines=20):
+    """mmephoto status: tình trạng có màu + log gần nhất."""
+    out = out or sys.stdout
+    lines, _ = render_status(log_lines=log_lines)
+    out.write("\n".join(lines) + "\n")
+
+# ----- thao tác bật/tắt -----
+def _kill_ps_filter():
+    # Tắt mọi tiến trình đồng bộ (cả bản cũ chạy qua run_hidden.vbs), TRỪ bảng điều khiển/lệnh xem trạng thái
+    return ("Get-CimInstance Win32_Process | Where-Object { ($_.Name -match '^(python|pythonw|wscript)\\.exe$') "
+            "-and ($_.CommandLine -match 'sync_client\\.py|run_hidden\\.vbs') "
+            "-and ($_.CommandLine -notmatch '--(menu|status|update|restart|stop|start)') "
+            f"-and ($_.ProcessId -ne {os.getpid()}) }} | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+
+def stop_tool(wait=10):
+    """Tắt tool đang chạy ngầm. Trả về True nếu đã tắt hẳn."""
+    if os.name == 'nt':
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", _kill_ps_filter()],
+                           capture_output=True, timeout=30, **_no_window_kwargs())
+        except Exception:
+            pass
+    else:
+        import signal
+        data = _read_json(STATUS_FILE, backup=False) or {}
+        sup = query_supervisor() or {}
+        for pid in (sup.get("pid"), data.get("supervisorPid"), data.get("pid")):
+            try:
+                if pid and int(pid) != os.getpid():
+                    os.kill(int(pid), signal.SIGTERM)
+            except (OSError, ValueError, TypeError):
+                pass
+    end = time.time() + wait
+    while time.time() < end:
+        data = _read_json(STATUS_FILE, backup=False) or {}
+        if query_supervisor(timeout=0.5) is None and not pid_alive(data.get("pid")):
+            return True
+        time.sleep(0.5)
+    return False
+
+def start_tool():
+    """Bật tool chạy ngầm (giống lúc khởi động máy)."""
+    script = os.path.abspath(__file__)
+    if os.name == 'nt':
+        vbs = os.path.join(BASE_DIR, "run_hidden.vbs")
+        if os.path.exists(vbs):
+            subprocess.Popen(["wscript.exe", vbs], cwd=BASE_DIR)
+        else:
+            subprocess.Popen(f'start "" /min "{sys.executable}" "{script}"', cwd=BASE_DIR, shell=True)
+    else:
+        env = dict(os.environ)
+        env.pop(CHILD_ENV, None)
+        subprocess.Popen([sys.executable, script], cwd=BASE_DIR, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+def wait_running(since, timeout=45, out=None):
+    """Chờ tool báo trạng thái mới (sau thời điểm since). Có chấm chạy để biết đang chờ chứ không treo."""
+    out = out or sys.stdout
+    end = time.time() + timeout
+    while time.time() < end:
+        data = _read_json(STATUS_FILE, backup=False) or {}
+        if (data.get("updatedAt") or 0) >= since and pid_alive(data.get("pid")):
+            out.write("\n")
+            return True
+        out.write(".")
+        out.flush()
+        time.sleep(1)
+    out.write("\n")
+    return False
+
+def action_restart(out=None, start_only=False):
+    out = out or sys.stdout
+    def p(s=""):
+        out.write(s + "\n")
+        out.flush()
+    if start_only and gather_state()[0] != "red":
+        p(paint("  Tool đang chạy rồi, không cần bật thêm.", "green"))
+        return True
+    if not start_only:
+        p("  Đang tắt tool cũ...")
+        if not stop_tool():
+            p(paint("  Không tắt được tool cũ (vẫn thử bật lại).", "yellow"))
+    p("  Đang bật tool")
+    since = time.time()
+    start_tool()
+    out.write("  Đang chờ tool báo đã chạy")
+    out.flush()
+    ok = wait_running(since, out=out)
+    if ok:
+        p(paint("  ✓ Đã bật. Tool chạy ngầm, cửa sổ này đóng được, ảnh vẫn lên web bình thường.", "green"))
+    else:
+        p(paint("  ✗ Chưa thấy tool chạy sau 45 giây. Chụp màn hình này gửi quản lý.", "red"))
+        p(paint("    Mở log: chọn 9 → 4.", "dim"))
+    return ok
+
+def action_stop(out=None):
+    out = out or sys.stdout
+    ok = stop_tool()
+    out.write((paint("  Đã tắt. Ảnh sẽ KHÔNG lên web cho tới khi bật lại (nhấn 3).", "yellow") if ok
+               else paint("  Không tắt được hẳn. Thử lại hoặc khởi động lại máy.", "red")) + "\n")
+    return ok
+
+def action_update(out=None):
+    out = out or sys.stdout
+    out.write("  Đang kiểm tra bản mới trên GitHub...\n")
+    out.flush()
+    changed = auto_update(force=True)
+    if not changed:
+        out.write(paint("  Đã là bản mới nhất (hoặc không tải được, xem dòng phía trên).", "green") + "\n")
+        return False
+    out.write(paint("  Đã tải bản mới. Khởi động lại tool để dùng bản mới...", "cyan") + "\n")
+    action_restart(out)
+    return True
+
+# ----- bảng điều khiển -----
+def _clear():
+    if os.name == 'nt':
+        os.system("cls")
+    else:
+        sys.stdout.write("\033[2J\033[H" if _COLOR else "\n" * 2)
+
+def _getkey():
+    """Đọc 1 phím (Windows không cần Enter). Hết dữ liệu vào (stdin đóng) -> '0' (thoát)."""
+    if os.name == 'nt' and sys.stdin and sys.stdin.isatty():
+        import msvcrt
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):  # phím đặc biệt (mũi tên, F1...): bỏ byte thứ 2
+            msvcrt.getwch()
+            return ""
+        return ch
+    line = sys.stdin.readline()
+    if not line:
+        return "0"
+    return line.strip()[:1]
+
+def _key_pressed_within(seconds):
+    if os.name == 'nt' and sys.stdin and sys.stdin.isatty():
+        import msvcrt
+        end = time.time() + seconds
+        while time.time() < end:
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+                return True
+            time.sleep(0.1)
+        return False
+    import select
+    try:
+        r, _, _ = select.select([sys.stdin], [], [], seconds)
+    except (OSError, ValueError):
+        time.sleep(seconds)
+        return True
+    if r:
+        sys.stdin.readline()
+        return True
+    return False
+
+def _pause(msg="Nhấn phím bất kỳ để quay về menu..."):
+    sys.stdout.write("\n" + paint("  " + msg, "dim") + "\n")
+    sys.stdout.flush()
+    _getkey()
+
+def _confirm(question):
+    sys.stdout.write("  " + paint(question, "yellow") + " (C = có / K = không): ")
+    sys.stdout.flush()
+    ans = _getkey().lower()
+    sys.stdout.write(ans + "\n")
+    return ans in ("c", "y")
+
+def live_status():
+    """Màn trạng thái tự làm mới mỗi 3 giây cho tới khi bấm phím."""
+    while True:
+        _clear()
+        lines, _ = render_status(log_lines=15)
+        sys.stdout.write("\n".join(lines) + "\n\n")
+        sys.stdout.write(paint(f"  Tự làm mới mỗi 3 giây (lúc {time.strftime('%H:%M:%S')}). "
+                               "Nhấn phím bất kỳ để quay về menu.", "dim") + "\n")
+        sys.stdout.flush()
+        if _key_pressed_within(3):
+            return
+
+MENU = (
+    ("1", "Xem trạng thái + log (tự làm mới)"),
+    ("2", "Khởi động lại đồng bộ"),
+    ("3", "Bật"),
+    ("4", "Tắt"),
+    ("5", "Cập nhật bản mới"),
+)
+
+def admin_menu():
+    while True:
+        _clear()
+        sys.stdout.write(paint("  QUẢN TRỊ (dành cho quản lý)", "white", "bold") + "\n\n")
+        sys.stdout.write("  1  Cài lại chạy cùng Windows + thư viện Python\n")
+        sys.stdout.write("  2  Đổi phòng / đăng ký lại máy (xoá cấu hình)\n")
+        sys.stdout.write("  3  Mở thư mục tool\n")
+        sys.stdout.write("  4  Mở file log\n")
+        sys.stdout.write(paint("  0  Quay lại", "dim") + "\n\n  Chọn số: ")
+        sys.stdout.flush()
+        k = _getkey()
+        sys.stdout.write(k + "\n")
+        bat = os.path.join(BASE_DIR, "mmephoto.bat")
+        if k == "1":
+            if os.name == 'nt':
+                subprocess.call(["cmd", "/c", bat, "install"], cwd=BASE_DIR)
+            _pause()
+        elif k == "2":
+            if _confirm("Xoá cấu hình phòng hiện tại và đăng ký lại? Tool sẽ tắt cho tới khi đăng ký xong."):
+                stop_tool()
+                if os.path.exists(CONFIG_FILE):
+                    os.remove(CONFIG_FILE)
+                if os.name == 'nt':
+                    subprocess.Popen(f'start "Dang ky phong" cmd /k ""{sys.executable}" "{os.path.abspath(__file__)}""',
+                                     cwd=BASE_DIR, shell=True)
+                sys.stdout.write(paint("  Đã mở cửa sổ đăng ký phòng mới.", "cyan") + "\n")
+                _pause()
+        elif k == "3":
+            if os.name == 'nt':
+                subprocess.Popen(["explorer", BASE_DIR])
+        elif k == "4":
+            if os.name == 'nt':
+                subprocess.Popen(["notepad", LOG_FILE])
+        elif k in ("0", "\x1b", "\r", "\n", ""):
+            return
+
+def menu_main():
+    """Bảng điều khiển: trạng thái có màu ở đầu, chọn số, làm xong quay lại menu (không tự đóng)."""
+    enable_color()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            apply_config(load_config())
+        except Exception:
+            pass
+    set_console_title("LL PHOTOBOOTH - BANG DIEU KHIEN DONG BO ANH")
+    while True:
+        _clear()
+        lines, _ = render_status(log_lines=0)
+        sys.stdout.write("\n".join(lines) + "\n\n")
+        for key, label in MENU:
+            sys.stdout.write(f"  {paint(key, 'white', 'bold')}  {label}\n")
+        sys.stdout.write(paint("  9  Quản trị (cài đặt, đổi phòng, mở log)", "dim") + "\n")
+        sys.stdout.write(paint("  0  Thoát (tool vẫn chạy ngầm)", "dim") + "\n\n  Chọn số: ")
+        sys.stdout.flush()
+        k = _getkey()
+        sys.stdout.write(k + "\n")
+        if k == "1":
+            live_status()
+        elif k == "2":
+            action_restart()
+            _pause()
+        elif k == "3":
+            action_restart(start_only=True)
+            _pause()
+        elif k == "4":
+            if _confirm("Tắt đồng bộ? Ảnh sẽ KHÔNG lên web cho tới khi bật lại."):
+                action_stop()
+                _pause()
+        elif k == "5":
+            changed = action_update()
+            if changed:
+                _pause("Đã cập nhật. Nhấn phím bất kỳ để mở lại menu (bản mới).")
+                return 10  # .bat mở lại menu bằng code mới
+            _pause()
+        elif k == "9":
+            admin_menu()
+        elif k == "0":
+            color, title, _, _ = gather_state()
+            if color == "red":
+                sys.stdout.write(paint(f"  Lưu ý: {title}. Nhấn 2 trong menu để bật lại.", "red") + "\n")
+                time.sleep(2)
+            return 0
+
+def _cli_init():
+    enable_color()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            apply_config(load_config())
+        except Exception:
+            pass
 
 if __name__ == "__main__":
+    if "--menu" in sys.argv:
+        sys.exit(menu_main())
     if "--status" in sys.argv:
+        _cli_init()
         print_status()
+        sys.exit(0)
+    if "--restart" in sys.argv or "--start" in sys.argv:
+        # mmephoto restart / start: làm xong hiện trạng thái để biết chắc tool đã chạy
+        _cli_init()
+        action_restart(start_only="--start" in sys.argv)
+        print()
+        print_status(log_lines=8)
+        if "--pause" in sys.argv:
+            _pause("Nhấn phím bất kỳ để đóng cửa sổ này.")
+        sys.exit(0)
+    if "--stop" in sys.argv:
+        _cli_init()
+        action_stop()
         sys.exit(0)
     if "--update" in sys.argv:
         # mmephoto update: tải bản mới ngay (không cần Git), rồi .bat bật lại tool
-        if os.path.exists(CONFIG_FILE):
-            apply_config(load_config())
+        _cli_init()
         if not auto_update(force=True):
             log("[CẬP NHẬT] Không có gì để cập nhật (đã là bản mới nhất, hoặc không tải được).")
         sys.exit(0)

@@ -335,7 +335,7 @@ class HealthTest(Base):
         out = io.StringIO()
         self.sc.print_status(out)
         text = out.getvalue()
-        self.assertIn("ĐANG CHẠY - OK", text)
+        self.assertIn("ĐANG CHẠY BÌNH THƯỜNG", text)
         self.assertIn("[Linh/01.jpg] Hoàn tất.", text)
 
     def test_print_status_when_not_running(self):
@@ -345,7 +345,7 @@ class HealthTest(Base):
         out = io.StringIO()
         self.sc.print_status(out)
         self.assertIn("KHÔNG CHẠY", out.getvalue())
-        self.assertIn("mmephoto restart", out.getvalue())
+        self.assertIn("Nhấn 2 để bật lại", out.getvalue())
 
 
 class SuperviseTest(Base):
@@ -371,6 +371,67 @@ class SuperviseTest(Base):
         self.assertEqual(sleeps, [5, 2])            # crash -> 5s, tự yêu cầu -> 2s
         self.assertIn("chạy lần 1 1", out.getvalue())  # log của tiến trình con đi qua bộ giám sát
         self.assertTrue(any("dừng bất ngờ" in m for m in self.logs))
+
+
+class DisplayTest(Base):
+    def test_colorize_only_when_color_enabled(self):
+        line = "2026-11-27 20:17:54     [OK] [Linh/01.jpg] Đã lên web."
+        self.sc._COLOR = False
+        self.assertEqual(self.sc.colorize_line(line), line)
+        self.sc._COLOR = True
+        out = self.sc.colorize_line(line, short_time=True)
+        self.assertIn("\033[92m", out)       # xanh lá
+        self.assertIn("20:17:54", out)
+        self.assertNotIn("2026-11-27", out)
+        self.assertIn("\033[91m", self.sc.colorize_line("2026-11-27 20:18:05     [LỖI R2] 01.jpg: lỗi mạng"))
+        self.assertIn("\033[93m", self.sc.colorize_line("2026-11-27 20:18:05 [-] Bỏ qua Linh/01.tif: đuôi"))
+        self.sc._COLOR = False
+
+    def test_ago(self):
+        now = 1_800_000_000
+        self.assertEqual(self.sc.ago(None, now), "chưa có")
+        self.assertEqual(self.sc.ago(now - 3, now), "vừa xong")
+        self.assertEqual(self.sc.ago(now - 45, now), "45 giây trước")
+        self.assertEqual(self.sc.ago(now - 125, now), "2 phút trước")
+        self.assertEqual(self.sc.ago(now - 7300, now), "2 giờ trước")
+
+    def status(self, **over):
+        snap = {"pid": os.getpid(), "updatedAt": time.time(), "state": "OK", "queue": 0, "busy": 0,
+                "failed": 0, "watchFolderOk": True, "version": "2.1.0", "branch": "thaodien", "room": "Selfbooth"}
+        snap.update(over)
+        self.sc._write_json_atomic(self.sc.STATUS_FILE, snap, backup=False)
+
+    def test_states(self):
+        with mock.patch.object(self.sc, "query_supervisor", return_value=None):
+            self.assertEqual(self.sc.gather_state()[0], "red")          # chưa từng chạy
+            self.status()
+            self.assertEqual(self.sc.gather_state()[1], "ĐANG CHẠY BÌNH THƯỜNG")
+            self.status(queue=3, busy=2)
+            self.assertEqual(self.sc.gather_state()[1], "ĐANG TẢI 5 ẢNH")
+            self.status(state="LỖI MẠNG")
+            self.assertEqual(self.sc.gather_state()[0], "red")
+            self.status(watchFolderOk=False)
+            self.assertIn("THƯ MỤC", self.sc.gather_state()[1])
+            self.status(updatedAt=time.time() - 600)
+            self.assertIn("KHÔNG CHẠY", self.sc.gather_state()[1])
+        with mock.patch.object(self.sc, "query_supervisor", return_value={"old": True}):
+            self.status(updatedAt=time.time() - 600)
+            self.assertEqual(self.sc.gather_state()[1], "ĐANG CHẠY BẢN CŨ")
+        with mock.patch.object(self.sc, "query_supervisor",
+                               return_value={"version": "2.1.0", "startedAt": time.time() - 600}):
+            self.assertIn("KẸT", self.sc.gather_state()[1])
+
+    def test_render_has_banner_and_log(self):
+        self.status(lastUploadAt=time.time() - 120, lastUploadFile="Linh/40.jpg")
+        with open(self.sc.LOG_FILE, "w", encoding="utf-8") as f:
+            f.write("2026-11-27 20:17:54     [OK] [Linh/40.jpg] Đã lên web.\n")
+        with mock.patch.object(self.sc, "query_supervisor", return_value=None):
+            lines, color = self.sc.render_status(log_lines=5)
+        text = "\n".join(lines)
+        self.assertEqual(color, "green")
+        self.assertIn("● ĐANG CHẠY BÌNH THƯỜNG", text)
+        self.assertIn("2 phút trước (Linh/40.jpg)", text)
+        self.assertIn("20:17:54 [OK]", text.replace("     ", " "))
 
 
 class UpdateTest(Base):
@@ -611,7 +672,35 @@ class EndToEndTest(unittest.TestCase):
         out = subprocess.run([sys.executable, "sync_client.py", "--status"], cwd=self.home,
                              capture_output=True, text=True, timeout=20,
                              env=dict(os.environ, PYTHONIOENCODING="utf-8")).stdout
-        self.assertIn("ĐANG CHẠY", out)
+        self.assertRegex(out, "ĐANG (CHẠY|TẢI)")
+
+    def run_menu(self, keys, timeout=90):
+        env = dict(os.environ, MME_SYNC_NO_UPDATE="1", NO_COLOR="1")
+        return subprocess.run([sys.executable, "sync_client.py", "--menu"], cwd=self.home, input=keys,
+                              capture_output=True, text=True, timeout=timeout, env=env)
+
+    def test_menu_start_stop_and_returns_to_menu(self):
+        r = self.run_menu("0\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("KHÔNG CHẠY", r.stdout)
+        self.assertIn("Khởi động lại đồng bộ", r.stdout)
+
+        # 3 = Bật -> chờ tool chạy thật -> quay lại menu (menu hiện lần 2) -> 0 thoát
+        r = self.run_menu("3\n\n0\n")
+        self.assertIn("Đã bật", r.stdout, r.stdout[-2000:])
+        self.assertEqual(r.stdout.count("Chọn số:"), 2)
+        self.assertIn("ĐANG CHẠY BÌNH THƯỜNG", r.stdout.split("Chọn số:")[1])
+        self.assertIsNotNone(json.load(open(os.path.join(self.home, "sync_status.json"), encoding="utf-8")))
+
+        # 4 = Tắt, hỏi lại "k" -> không tắt
+        r = self.run_menu("4\nk\n0\n")
+        self.assertNotIn("Đã tắt", r.stdout)
+        self.assertTrue(port_free(49512) is False)
+
+        # 4 = Tắt, đồng ý -> tắt hẳn
+        r = self.run_menu("4\nc\n\n0\n")
+        self.assertIn("Đã tắt", r.stdout, r.stdout[-2000:])
+        self.wait_for(lambda: port_free(49512), timeout=10, what="tool tắt hẳn")
 
 
 if __name__ == "__main__":
