@@ -12,6 +12,8 @@ if "%CMD%"=="reset" goto reset
 if "%CMD%"=="start" goto start
 if "%CMD%"=="stop" goto stop
 if "%CMD%"=="setup" goto setup
+if "%CMD%"=="restart" goto restart
+if "%CMD%"=="status" goto status
 if "%CMD%"=="add_to_path" goto add_to_path
 if "%CMD%"=="6" goto add_to_path
 if "%CMD%"=="help" goto help
@@ -28,13 +30,17 @@ echo  2. Cap nhat (Update) - Tai code moi nhat va Restart
 echo  3. Reset cau hinh    - Xoa phong cu va Dang ky lai
 echo  4. Start             - Bat script chay ngam
 echo  5. Stop              - Tat script dang chay ngam
+echo  6. Khoi dong lai      - Tat roi bat lai dong bo (khi bi treo)
+echo  7. Trang thai        - Xem tool co dang chay, hang cho, loi gan nhat
 echo ========================================================
-set /p opt="Chon tuy chon (1-5): "
+set /p opt="Chon tuy chon (1-7): "
 if "%opt%"=="1" goto install
 if "%opt%"=="2" goto update
 if "%opt%"=="3" goto reset
 if "%opt%"=="4" goto start
 if "%opt%"=="5" goto stop
+if "%opt%"=="6" goto restart
+if "%opt%"=="7" goto status
 goto end
 
 :help
@@ -45,11 +51,17 @@ echo   mmephoto setup    - Mo Terminal de nhap thong tin Phong
 echo   mmephoto reset    - Xoa file config.json de dang ky lai phong
 echo   mmephoto start    - Chay ngam sync_client.py
 echo   mmephoto stop     - Dung sync_client.py
+echo   mmephoto restart  - Khoi dong lai dong bo (khi bi treo) va xem trang thai
+echo   mmephoto status   - Xem trang thai dong bo va 20 dong log cuoi
 goto end
 
 :install
-echo [*] Dang cai dat thu vien Python (requests, watchdog, pillow)...
-pip install requests watchdog pillow
+echo [*] Dang cai dat thu vien Python (requirements.txt)...
+if exist requirements.txt (
+    python -m pip install -r requirements.txt
+) else (
+    python -m pip install requests watchdog pillow
+)
 
 echo [*] Tao script vbs de chay ngam...
 echo Set oShell = CreateObject ("Wscript.Shell") > run_hidden.vbs
@@ -102,6 +114,28 @@ goto end
 echo [*] Dang tat ngam sync_client.py...
 call :kill_sync
 echo [OK] Da tat!
+if "%CMD%"=="" pause
+goto end
+
+:restart
+echo [*] Dang khoi dong lai dong bo anh...
+call :kill_sync
+if exist run_hidden.vbs (
+    start "" wscript.exe run_hidden.vbs
+) else (
+    start "" /min cmd /c python sync_client.py
+)
+echo [*] Cho 15 giay de tool khoi dong...
+timeout /t 15 /nobreak >nul
+python sync_client.py --status
+echo.
+echo Dong "Tinh trang" ghi DANG CHAY la da xong. Neu ghi KHONG CHAY: chup man hinh nay gui quan ly.
+echo Nhan phim bat ky de dong cua so nay.
+pause >nul
+goto end
+
+:status
+python sync_client.py --status
 if "%CMD%"=="" pause
 goto end
 

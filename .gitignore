@@ -1,0 +1,15 @@
+# File riêng của từng máy booth: không đưa lên Git, để "git pull" (tự cập nhật) không bao giờ bị kẹt
+config.json
+processed_files.json*
+session_folders.json*
+sync_status.json*
+sync_client.log*
+run_hidden.vbs
+__pycache__/
+*.pyc
+.venv/
+venv/
+# Thư mục sao lưu ảnh gốc: <chi nhánh>/<phòng>/<phiên> nằm ngay trong thư mục cài đặt
+/*/
+!/tests/
+photos/

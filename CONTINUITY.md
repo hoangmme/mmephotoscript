@@ -11,7 +11,8 @@
 - **Status:**
   - Done: Triển khai thành công tính năng "chạy lần 2 tự đưa cửa sổ terminal của instance cũ lên trước màn hình" trong `sync_client.py` (commit `9814b61`).
   - Done: Sửa lỗi `mmephoto stop` bị lặp vô tận trên Windows (commit `eb9fd83`): thêm `.gitattributes` ép CRLF cho file `.bat`, sửa lệnh PowerShell lọc theo tên tiến trình (`python.exe`/`wscript.exe`), và cách ly tiến trình `git pull` khi update.
-  - Current Focus: Kiểm thử và theo dõi thực tế trên máy Client Windows khi vận hành.
+  - Done (2026-11-27, nhánh `feat/sync-v2`, v2.0.0): sửa lỗi thư mục trùng tên khách cũ bị bỏ qua không log (vụ khách "Linh" ở Thảo Điền 19/11); bộ giám sát tự chạy lại + tự cập nhật bằng git pull; tự phát hiện treo; tắt QuickEdit; `mmephoto restart/status` + shortcut desktop; heartbeat gửi server; test `tests/test_sync_client.py` (28 test, có test đầu-cuối với server giả).
+  - Current Focus: Thử bản 2.0 trên 1 máy booth Windows thật (QuickEdit, shortcut, .bat restart/status chưa chạy thử trên Windows) rồi mới cập nhật hàng loạt. Phía server (repo mmephoto) làm sau: heartbeat, log upload/xoá phiên, đổi tên phiên khi `folderIsNew`.
   - Lưu ý: Instance chạy ẩn (VBS) sẽ được hiển thị khi chạy lần 2 -> đóng cửa sổ này sẽ dừng đồng bộ (đã bổ sung cảnh báo hướng dẫn nhân viên thu nhỏ/minimize thay vì đóng). Lần chạy ngầm thứ 2 (Startup/`mmephoto start`) không tự kích hoạt cửa sổ để tránh đè lên app chụp ảnh.
 
 - **Flags (Drift/Critical/Entropy):**
@@ -24,3 +25,4 @@
   - `sync_client.py`: Script đồng bộ ảnh client.
   - `mmephoto.bat`: Menu và lệnh CLI quản trị trên Windows.
   - `install.ps1`: Script cài đặt tự động PowerShell.
+  - File riêng mỗi máy (đã .gitignore): `config.json`, `processed_files.json` (v2: {path: [size, mtime]}), `session_folders.json` (thư mục -> tên phiên), `sync_status.json`, `sync_client.log`.
