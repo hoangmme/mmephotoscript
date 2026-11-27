@@ -28,7 +28,7 @@ Sau khi cài đặt xong, bạn có thể mở `cmd` hoặc `PowerShell` ở b�
 - `mmephoto setup` : Mở giao diện để nhập Mã Cài Đặt (Setup Code) và cấu hình thư mục ảnh.
 - `mmephoto start` : Bật tiến trình đồng bộ ảnh chạy ngầm.
 - `mmephoto stop` : Tắt tiến trình đồng bộ ảnh chạy ngầm.
-- `mmephoto update` : Cập nhật phiên bản code đồng bộ mới nhất từ Github.
+- `mmephoto update` : Tải bản mới nhất từ Github (không cần Git) rồi bật lại tool.
 - `mmephoto reset` : Xóa cấu hình hiện tại để đăng ký lại Phòng khác.
 - `mmephoto restart` : Khởi động lại đồng bộ (khi nghi bị treo) rồi hiện trạng thái.
 - `mmephoto status` : Xem tool có đang chạy không, số ảnh đang chờ, lỗi gần nhất và 20 dòng log cuối.
@@ -48,7 +48,7 @@ Sau khi cài đặt xong, bạn có thể mở `cmd` hoặc `PowerShell` ở b�
 ## 🔧 Cơ chế tự vận hành (bản 2.0)
 
 - **Bộ giám sát:** `python sync_client.py` chạy một tiến trình giám sát, nó chạy tiến trình đồng bộ bên dưới. Tiến trình đồng bộ bị lỗi/tắt bất ngờ thì 5 giây sau tự chạy lại (lỗi liên tục thì 60 giây). Chỉ `mmephoto stop` mới tắt hẳn.
-- **Tự cập nhật:** mỗi lần chạy tiến trình đồng bộ, bộ giám sát `git pull --ff-only` (lỗi mạng thì vẫn chạy bản đang có). Trong lúc chạy, cứ 6 giờ kiểm tra bản mới, chỉ khởi động lại để cập nhật khi đã 10 phút không có ảnh mới. Tắt bằng `"auto_update": false` trong `config.json`. Riêng phần code của bộ giám sát chỉ đổi khi khởi động lại máy hoặc chạy `mmephoto update`.
+- **Tự cập nhật (không cần Git):** mỗi lần chạy tiến trình đồng bộ, bộ giám sát tải `sync_client.py`, `mmephoto.bat`, `requirements.txt` từ GitHub qua HTTPS và thay file nào khác (bản tải về hỏng thì không thay; mất mạng thì vẫn chạy bản đang có). Trong lúc chạy, cứ 6 giờ kiểm tra bản mới, chỉ khởi động lại để cập nhật khi đã 10 phút không có ảnh mới. Tắt bằng `"auto_update": false`, đổi nguồn bằng `"update_url"` trong `config.json`. Riêng phần code của bộ giám sát chỉ đổi khi khởi động lại máy hoặc chạy `mmephoto update`.
 - **Tự phát hiện treo:** 1 file xử lý quá 15 phút, hàng chờ 10 phút không nhúc nhích, vòng quét lại thư mục ngừng, hoặc bộ theo dõi thư mục chết → tự khởi động lại và ghi lý do vào log.
 - **Thư mục trùng tên khách cũ:** tool nhớ từng thư mục đã gửi lên với tên phiên nào (`session_folders.json`). Thư mục bị xoá rồi tạo lại cùng tên, hoặc để quá 3 giờ (`session_reuse_hours`) rồi lại có ảnh mới, sẽ lên web với tên phiên mới, ví dụ `Linh_2711`, thay vì bị bỏ qua hoặc đè ảnh khách cũ.
 - **Nhớ file theo nội dung:** `processed_files.json` lưu đường dẫn + kích thước + giờ sửa. File cùng tên nhưng nội dung mới sẽ được upload lại. Danh sách được dọn file đã xoá mỗi 10 phút.

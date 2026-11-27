@@ -373,6 +373,49 @@ class SuperviseTest(Base):
         self.assertTrue(any("dừng bất ngờ" in m for m in self.logs))
 
 
+class UpdateTest(Base):
+    def files(self, **over):
+        src = {"sync_client.py": b'print("moi")\nVERSION = "9.9.9"\n',
+               "mmephoto.bat": b"@echo off\necho moi\n",
+               "requirements.txt": b"requests\n"}
+        src.update(over)
+        return lambda name: src[name]
+
+    def test_downloads_changed_files_and_converts_bat_to_crlf(self):
+        with open(os.path.join(self.tmp, "requirements.txt"), "wb") as f:
+            f.write(b"requests\n")
+        changed = self.sc.download_update(apply=True, fetch=self.files())
+        self.assertEqual(sorted(changed), ["mmephoto.bat", "sync_client.py"])
+        with open(os.path.join(self.tmp, "mmephoto.bat"), "rb") as f:
+            self.assertEqual(f.read(), b"@echo off\r\necho moi\r\n")
+        # Lần 2: đã giống -> không thay gì
+        self.assertEqual(self.sc.download_update(apply=True, fetch=self.files()), [])
+
+    def test_check_only_does_not_write(self):
+        self.assertEqual(len(self.sc.download_update(apply=False, fetch=self.files())), 3)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "sync_client.py")))
+
+    def test_broken_download_is_not_applied(self):
+        bad = self.files(**{"sync_client.py": b'VERSION = "9"\ndef broken(:\n'})
+        with self.assertRaises(SyntaxError):
+            self.sc.download_update(apply=True, fetch=bad)
+        self.assertEqual(os.listdir(self.tmp), ["photos"])
+        not_tool = self.files(**{"sync_client.py": b"x = 1\n"})
+        with self.assertRaises(ValueError):
+            self.sc.download_update(apply=True, fetch=not_tool)
+
+    def test_auto_update_survives_network_error(self):
+        with mock.patch.object(self.sc, "_fetch_update_file", side_effect=OSError("mất mạng")):
+            self.assertFalse(self.sc.auto_update(force=True))
+        self.assertTrue(any("vẫn chạy bản hiện tại" in m for m in self.logs))
+
+    def test_real_repo_file_passes_validation(self):
+        with open(SCRIPT, "rb") as f:
+            data = f.read()
+        compile(data, "sync_client.py", "exec")
+        self.assertIn(b'\nVERSION = "', data)
+
+
 # --------------------------------------------------------------------------- đầu-cuối
 class FakeServer:
     """Server giả: presigned URL, PUT ảnh, notify, heartbeat. Ghi lại mọi notify."""

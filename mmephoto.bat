@@ -46,7 +46,7 @@ goto end
 :help
 echo Cac lenh ho tro:
 echo   mmephoto install  - Cai dat thu vien, tao shortcut Startup
-echo   mmephoto update   - Git pull code moi nhat va tu dong Restart
+echo   mmephoto update   - Tai code moi nhat tu Github va tu dong Restart
 echo   mmephoto setup    - Mo Terminal de nhap thong tin Phong
 echo   mmephoto reset    - Xoa file config.json de dang ky lai phong
 echo   mmephoto start    - Chay ngam sync_client.py
@@ -84,9 +84,9 @@ goto end
 :update
 echo [*] Dang dung sync_client.py de update...
 call :kill_sync
-echo [*] Dang lay code moi nhat tu Github va khoi dong lai...
-cmd /c "git pull && call mmephoto.bat start"
-exit /b 0
+echo [*] Dang tai code moi nhat tu Github (khong can Git) va khoi dong lai...
+:: Cung 1 dong: file .bat nay co the bi thay trong luc cap nhat, cmd khong duoc doc tiep file cu
+cmd /c "python sync_client.py --update & call mmephoto.bat start" & exit /b 0
 
 :reset
 echo [*] Dang dung service...
@@ -125,14 +125,9 @@ if exist run_hidden.vbs (
 ) else (
     start "" /min cmd /c python sync_client.py
 )
-echo [*] Cho 15 giay de tool khoi dong...
-timeout /t 15 /nobreak >nul
-python sync_client.py --status
-echo.
-echo Dong "Tinh trang" ghi DANG CHAY la da xong. Neu ghi KHONG CHAY: chup man hinh nay gui quan ly.
-echo Nhan phim bat ky de dong cua so nay.
-pause >nul
-goto end
+echo [*] Cho 20 giay de tool khoi dong (va tu cap nhat neu co ban moi)...
+:: Cung 1 dong: tool co the tu cap nhat file .bat nay trong luc dang cho
+timeout /t 20 /nobreak >nul & python sync_client.py --status & echo. & echo Dong "Tinh trang" ghi DANG CHAY la da xong. Neu ghi KHONG CHAY: chup man hinh nay gui quan ly. & echo Nhan phim bat ky de dong cua so nay. & pause >nul & exit /b 0
 
 :status
 python sync_client.py --status

@@ -468,6 +468,9 @@ def apply_config(config):
     RESCAN_INTERVAL = max(10, int(config.get("rescan_interval", 30)))
     AUTO_UPDATE = bool(config.get("auto_update", True)) and os.environ.get("MME_SYNC_NO_UPDATE") != "1"
     SESSION_REUSE_SECONDS = max(1800, int(float(config.get("session_reuse_hours", 3)) * 3600))
+    if config.get("update_url"):
+        global UPDATE_URL
+        UPDATE_URL = str(config["update_url"])
 
 class _Tee:
     """Ghi log ra cả console và file (script chạy ẩn nên không xem được console).
@@ -1327,24 +1330,13 @@ def update_title(snap):
     set_console_title(f"{WINDOW_TITLE_PREFIX} v{VERSION} - {BRANCH_ID}/{ROOM_ID} - "
                       f"{snap['state']} - chờ {snap['queue'] + snap['busy']}")
 
-def git_available():
-    return os.path.isdir(os.path.join(BASE_DIR, ".git")) and shutil.which("git") is not None
-
-def run_git(*args, timeout=40):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    return subprocess.run(["git", *args], cwd=BASE_DIR, capture_output=True, text=True,
-                          timeout=timeout, env=env, **_no_window_kwargs())
-
 def update_available():
-    """Có bản mới trên GitHub chưa (chỉ fetch, không đổi code đang chạy)."""
-    if not AUTO_UPDATE or not git_available():
+    """Có bản mới trên GitHub chưa (chỉ tải về so sánh, không đổi file nào)."""
+    if not AUTO_UPDATE:
         return False
     try:
-        if run_git("fetch", "--quiet").returncode != 0:
-            return False
-        r = run_git("rev-list", "--count", "HEAD..@{u}")
-        return r.returncode == 0 and int((r.stdout or "0").strip() or 0) > 0
-    except (OSError, ValueError, subprocess.SubprocessError):
+        return bool(download_update(apply=False))
+    except Exception:
         return False
 
 def monitor_loop():
@@ -1471,33 +1463,73 @@ def child_main():
     run_sync()
 
 # --- BỘ GIÁM SÁT: TỰ CẬP NHẬT + TỰ CHẠY LẠI KHI LỖI ---
-def auto_update():
-    """git pull trước mỗi lần chạy tiến trình đồng bộ. Lỗi (mất mạng, không có git, code trên máy bị sửa)
-    thì vẫn chạy bản hiện có: cập nhật không bao giờ được làm tool ngừng chạy."""
-    if not AUTO_UPDATE or not git_available():
+# Tải thẳng file từ GitHub qua HTTPS: máy booth KHÔNG cần cài Git (nhiều máy được chép thư mục tool vào,
+# không clone). Đổi nguồn bằng "update_url" trong config.json.
+UPDATE_URL = "https://raw.githubusercontent.com/hoangmme/mmephotoscript/main/"
+UPDATE_FILES = ("sync_client.py", "mmephoto.bat", "requirements.txt")
+
+def _fetch_update_file(name, timeout=30):
+    url = UPDATE_URL.rstrip("/") + "/" + name
+    r = requests.get(url, timeout=timeout, headers={"Cache-Control": "no-cache"})
+    r.raise_for_status()
+    return r.content
+
+def download_update(apply=True, fetch=None):
+    """So file trên GitHub với file trên máy. apply=True thì ghi đè file khác (ghi file tạm rồi đổi tên,
+    không bao giờ để file dở dang). Trả về danh sách file khác/đã thay. Lỗi mạng -> ném lỗi."""
+    fetch = fetch or _fetch_update_file
+    incoming = {}
+    for name in UPDATE_FILES:
+        data = fetch(name)
+        if name.endswith(".bat"):
+            # GitHub trả về xuống dòng LF; file .bat chạy bằng LF bị lệch dòng trên Windows -> đổi về CRLF
+            data = re.sub(rb"\r?\n", b"\r\n", data)
+        if name.endswith(".py"):
+            # Bản tải về bị cắt/hỏng thì không thay (tool phải luôn chạy được)
+            compile(data, name, "exec")
+            if b'\nVERSION = "' not in data:
+                raise ValueError(f"{name} tải về không phải tool đồng bộ")
+        incoming[name] = data
+    changed = []
+    for name, data in incoming.items():
+        path = os.path.join(BASE_DIR, name)
+        try:
+            with open(path, "rb") as f:
+                if f.read() == data:
+                    continue
+        except OSError:
+            pass
+        changed.append(name)
+        if apply:
+            tmp = path + ".new"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+    return changed
+
+def auto_update(force=False):
+    """Tải bản mới trước mỗi lần chạy tiến trình đồng bộ. Lỗi (mất mạng, GitHub chậm...) thì vẫn chạy
+    bản hiện có: cập nhật không bao giờ được làm tool ngừng chạy."""
+    if not AUTO_UPDATE and not force:
         return False
     try:
-        old = run_git("rev-parse", "HEAD").stdout.strip()
-        r = run_git("pull", "--ff-only", "--quiet")
-        if r.returncode != 0:
-            msg = (r.stderr or r.stdout or "").strip().splitlines()
-            log(f"[CẬP NHẬT] Không cập nhật được, vẫn chạy bản hiện tại: {msg[-1] if msg else 'lỗi git'}")
-            return False
-        new = run_git("rev-parse", "HEAD").stdout.strip()
-        if not old or not new or old == new:
-            return False
-        log(f"[CẬP NHẬT] Đã tải bản mới {old[:7]} -> {new[:7]}.")
-        changed = run_git("diff", "--name-only", old, new).stdout.split()
-        if "requirements.txt" in changed and os.path.exists(os.path.join(BASE_DIR, "requirements.txt")):
-            log("[CẬP NHẬT] Đang cài thư viện Python mới...")
+        changed = download_update(apply=True)
+    except Exception as e:
+        log(f"[CẬP NHẬT] Không kiểm tra được bản mới, vẫn chạy bản hiện tại: {e}")
+        return False
+    if not changed:
+        return False
+    log(f"[CẬP NHẬT] Đã tải bản mới: {', '.join(changed)}.")
+    if "requirements.txt" in changed:
+        log("[CẬP NHẬT] Đang cài thư viện Python mới...")
+        try:
             p = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"],
                                cwd=BASE_DIR, capture_output=True, text=True, timeout=300, **_no_window_kwargs())
             if p.returncode != 0:
                 log(f"[CẬP NHẬT] Cài thư viện lỗi: {(p.stderr or p.stdout).strip()[-300:]}")
-        return True
-    except (OSError, subprocess.SubprocessError) as e:
-        log(f"[CẬP NHẬT] Bỏ qua cập nhật: {e}")
-        return False
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"[CẬP NHẬT] Cài thư viện lỗi: {e}")
+    return True
 
 def _pump_output(stream):
     """Chuyển log của tiến trình đồng bộ ra console + file log (chỉ bộ giám sát ghi file log)."""
@@ -1678,6 +1710,13 @@ def print_status(out=None):
 if __name__ == "__main__":
     if "--status" in sys.argv:
         print_status()
+        sys.exit(0)
+    if "--update" in sys.argv:
+        # mmephoto update: tải bản mới ngay (không cần Git), rồi .bat bật lại tool
+        if os.path.exists(CONFIG_FILE):
+            apply_config(load_config())
+        if not auto_update(force=True):
+            log("[CẬP NHẬT] Không có gì để cập nhật (đã là bản mới nhất, hoặc không tải được).")
         sys.exit(0)
     if os.environ.get(CHILD_ENV) == "1":
         child_main()
